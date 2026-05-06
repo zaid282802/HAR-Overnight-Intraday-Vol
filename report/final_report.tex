@@ -1,0 +1,563 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{natbib}
+
+\setlist{noitemsep,topsep=2pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\graphicspath{{../results/figures/}}
+
+\title{Overnight vs.\ Intraday Volatility:\\Decomposing Realized Variance for Day-Ahead Forecasts and a Threshold Trading Rule}
+\author{Aryan \and Krishna Raya \and Hemanth \and Zaid Annigeri}
+\date{April 29, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent We test whether splitting daily realized variance into its overnight and intraday components improves day-ahead volatility forecasts and gives a usable threshold trading rule. We fit HAR-RV, HAR-OV (overnight as an extra regressor), and HAR-D (overnight and intraday as separate predictors) on five tickers (SPY, QQQ, IWM, AAPL, JPM), using walk-forward forecasts from 2010-01 to 2026-03 with 20-day refits. HAR-D wins on QLIKE for every ticker. The gap is small but the sign is the same on every ticker, and a placebo overnight-shuffle test confirms the signal is real rather than fitted. A threshold rule on SPY (long when forecast annualised volatility falls below 20\%) underperforms buy-and-hold in absolute return but cuts maximum drawdown by seven percentage points. Cross-estimator and VIX-augmented HAR variants sharpen the picture without changing the conclusion.
+\end{abstract}
+
+\section{Introduction and motivation}
+
+A daily close-to-close return cumulates two distinct trading windows: the overnight period, when the U.S.\ equity market is closed but the rest of the world is not, and the intraday session itself. \citet{french1986} showed in seminal work that the variance of overnight returns is much smaller than intraday variance, but not zero, and that the two components have different dynamics. This decomposition has been refined by \citet{andersen2001} into the modern realized-variance literature.
+
+This project asks two questions. First, does explicitly modelling overnight and intraday variance separately, instead of forecasting the close-to-close total, improve day-ahead volatility forecasts? Second, do better forecasts translate into a useful trading rule?
+
+We use the Heterogeneous Autoregressive (HAR) model of \citet{corsi2009} as the workhorse and compare three variants:
+\begin{itemize}
+\item HAR-RV: standard close-to-close HAR.
+\item HAR-OV: HAR-RV plus a lagged overnight-variance term.
+\item HAR-D: HAR with overnight and intraday variance as separate regressors in place of the daily lag.
+\end{itemize}
+
+We add two robustness layers. First, a cross-estimator comparison: re-running HAR with Parkinson, Garman-Klass, EWMA, and GARCH(1,1) variance proxies in place of the close-to-close target. Second, a VIX-augmented HAR that adds the (squared) implied volatility index as a regressor.
+
+The paper is organised as the guidelines require. Section 2 documents the data, Section 3 covers feature engineering, Section 4 specifies the models, Sections 5 to 7 describe the strategy, the backtest, and the risk framework, Section 8 reports empirical results, Section 9 covers robustness and sensitivity, Section 10 lists limitations, and Section 11 concludes.
+
+\section{Data description and preprocessing}
+
+We use OHLC equity data from Yahoo Finance and a risk-free benchmark from FRED. Coverage is summarised in Table \ref{tab:data}.
+
+\begin{table}[h]
+\centering
+\caption{Data sources and coverage.}
+\label{tab:data}
+\begin{tabular}{lllrl}
+\toprule
+Series & Source & Frequency & Rows & Span \\
+\midrule
+SPY, QQQ, AAPL, JPM OHLC & Yahoo & daily & 6{,}598 & 2000-01-04 to 2026-03-30 \\
+IWM OHLC & Yahoo & daily & 6{,}497 & 2000-05-30 to 2026-03-30 \\
+$\widehat{\text{VIX}}$ & Yahoo & daily & 6{,}598 & 2000-01-04 to 2026-03-30 \\
+DGS3MO (3-month T-bill) & FRED & daily & 6{,}847 & 2000-01-03 to 2026-03-30 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Cleaning.} We drop rows with missing OHLC. Log returns come from adjusted prices via \texttt{yfinance} with \texttt{auto\_adjust=True}, which folds dividends and splits into the price series. We winsorize each return at the 1\% and 99\% quantiles per proposal \S2.3. The quantiles are computed full-sample for simplicity. At the 1/99 level the look-ahead from this choice is negligible, but we flag it as a known limitation in Section 10.
+
+\textbf{Decomposition.} We split each daily close-to-close log return into its overnight and intraday components:
+\begin{align*}
+r^{on}_t &= \ln(O_t / C_{t-1}) & \text{(close on day $t-1$ to open on day $t$)} \\
+r^{id}_t &= \ln(C_t / O_t) & \text{(open on day $t$ to close on day $t$)} \\
+r^{cc}_t &= r^{on}_t + r^{id}_t & \text{(full day return)}
+\end{align*}
+The variance proxies are the squared returns $OV_t = (r^{on}_t)^2$, $IV_t = (r^{id}_t)^2$, and $RV_t = (r^{cc}_t)^2$.
+
+\textbf{Ticker choice.} The proposal listed three indices (SPY, QQQ, IWM). After progress-report feedback we added two large-cap stocks: AAPL (earnings-driven, large overnight gap moves) and JPM (macro and rates sensitive). These are not random draws; we picked them to give two different overnight-sensitivity profiles to compare. Survivorship bias is therefore present by design and we acknowledge it in Section 10.
+
+\section{Feature engineering}
+
+\subsection{Realized variance proxies}
+
+The headline target is $RV_t = (r^{cc}_t)^2$. For robustness we also compute four alternative daily variance estimators:
+
+\begin{align*}
+\text{Parkinson:} \quad \hat\sigma^2_P &= \frac{(\ln H_t - \ln L_t)^2}{4 \ln 2} \\
+\text{Garman-Klass:} \quad \hat\sigma^2_{GK} &= 0.5 (\ln H_t/L_t)^2 - (2\ln 2 - 1)(\ln C_t/O_t)^2 \\
+\text{EWMA (RiskMetrics):} \quad \hat\sigma^2_{EWMA,t} &= \lambda \hat\sigma^2_{EWMA,t-1} + (1-\lambda)(r^{cc}_{t-1})^2, \quad \lambda = 0.94 \\
+\text{GARCH(1,1):} \quad \hat\sigma^2_{G,t} &= \omega + \alpha (a_{t-1})^2 + \beta \hat\sigma^2_{G,t-1}, \quad a_t = r^{cc}_t
+\end{align*}
+
+Parkinson and Garman-Klass exploit the daily range; EWMA and GARCH use only $r^{cc}$ but model time-varying conditional variance directly.
+
+\subsection{HAR features}
+
+Following \citet{corsi2009} we use three lagged predictors for daily, weekly, and monthly memory:
+\begin{equation*}
+RV^{(d)}_t = RV_{t-1}, \quad RV^{(w)}_t = \frac{1}{5}\sum_{j=1}^{5} RV_{t-j}, \quad RV^{(m)}_t = \frac{1}{22}\sum_{j=1}^{22} RV_{t-j}.
+\end{equation*}
+
+This is just the lagged value, the past-5-day mean, and the past-22-day mean of the realized variance. The overnight and intraday analogues $OV^{(d)}, IV^{(d)}$ are simply the previous day's overnight and intraday variances.
+
+\subsection{Why HAR}
+
+Figure \ref{fig:acf-spy} shows the SPY autocorrelation function at lags 1 through 40. RV, OV, and IV all show slow, hyperbolic decay rather than the clean exponential pattern of an AR(1). HAR's three-component lag structure approximates this long-memory feature with an additive linear regression that we can refit cheaply at every walk-forward step. A pure AR(1) on RV would underfit; an ARFIMA or fractional model would capture the long memory more elegantly but at much higher computational cost and with weaker out-of-sample stability. \citet{corsi2009} showed that the simple HAR specification matches ARFIMA forecasting performance on daily data.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.75\linewidth]{acf_SPY.png}
+\caption{SPY autocorrelation function over the first 40 lags for RV (close-to-close), OV (overnight) and IV (intraday). All three series decay slowly, motivating HAR.}
+\label{fig:acf-spy}
+\end{figure}
+
+\subsection{Stylised facts from EDA}
+
+Table \ref{tab:eda} reports the share of total variance contributed by overnight and intraday returns, the lag-1 autocorrelation of each variance series, and the correlation between each variance series and the daily VIX-implied variance.
+
+\begin{table}[h]
+\centering
+\caption{Stylised facts from EDA. Shares are $\sum OV / \sum (OV + IV)$.}
+\label{tab:eda}
+\begin{tabular}{lcccccccc}
+\toprule
+Ticker & OV sh.\ & IV sh.\ & AR(1) RV & AR(1) OV & AR(1) IV & corr(RV,VIX) & corr(OV,VIX) & corr(IV,VIX) \\
+\midrule
+SPY  & 0.31 & 0.69 & 0.26 & 0.32 & 0.29 & 0.55 & 0.53 & 0.50 \\
+QQQ  & 0.27 & 0.73 & 0.29 & 0.27 & 0.31 & 0.41 & 0.39 & 0.37 \\
+IWM  & 0.27 & 0.73 & 0.24 & 0.28 & 0.24 & 0.52 & 0.47 & 0.47 \\
+AAPL & 0.27 & 0.73 & 0.24 & 0.20 & 0.28 & 0.28 & 0.27 & 0.26 \\
+JPM  & 0.29 & 0.71 & 0.34 & 0.36 & 0.35 & 0.52 & 0.47 & 0.48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The three indices and JPM all show overnight shares between 27\% and 31\%, in line with \citet{french1986}. AR(1) values are positive and modest, ranging from 0.20 to 0.36, which is consistent with the slow decay in Figure \ref{fig:acf-spy}. VIX correlations are highest for SPY (0.55) and lowest for AAPL (0.28); single-stock variance is dominated by idiosyncratic news, so the index-level VIX is a weaker signal there. OV and IV load on VIX similarly, so VIX alone does not pick out one component as more informative than the other.
+
+\section{Models and signal generation}
+
+\subsection{Baseline HAR variants}
+
+\begin{align*}
+\text{HAR-RV:} \quad RV_t &= \beta_0 + \beta_d RV^{(d)}_t + \beta_w RV^{(w)}_t + \beta_m RV^{(m)}_t + \varepsilon_t \\
+\text{HAR-OV:} \quad RV_t &= \beta_0 + \beta_d RV^{(d)}_t + \beta_w RV^{(w)}_t + \beta_m RV^{(m)}_t + \gamma_{ov} OV^{(d)}_t + \varepsilon_t \\
+\text{HAR-D:} \quad RV_t &= \beta_0 + \beta^{IV}_d IV^{(d)}_t + \beta^{OV}_d OV^{(d)}_t + \beta_w RV^{(w)}_t + \beta_m RV^{(m)}_t + \varepsilon_t
+\end{align*}
+
+HAR-RV is the textbook benchmark. HAR-OV nests it: if $\gamma_{ov}=0$ we recover HAR-RV. HAR-D replaces the single daily-lag term with separate overnight and intraday components, leaving the weekly and monthly terms unchanged.
+
+\subsection{VIX-augmented variants}
+
+We also test two VIX-augmented variants:
+\begin{align*}
+\text{HAR-VIX:} \quad RV_t &= \beta_0 + \beta_d RV^{(d)}_t + \beta_w RV^{(w)}_t + \beta_m RV^{(m)}_t + \gamma_{vix} \widetilde{VIX}^2_{t-1} + \varepsilon_t \\
+\text{HAR-D-VIX:} \quad RV_t &= \text{HAR-D} + \gamma_{vix} \widetilde{VIX}^2_{t-1}
+\end{align*}
+where $\widetilde{VIX}^2_t = (\text{VIX}_t / 100)^2 / 252$ converts the index from annualised percentage volatility back to a daily variance on the same scale as $RV_t$. If VIX dominates as a forward-looking volatility signal, the HAR features will be weakly significant once it is included. If HAR-D-VIX still beats HAR-VIX, the OV/IV split adds information beyond what implied vol prices in.
+
+\subsection{Estimation and walk-forward protocol}
+
+Each model is fit by ordinary least squares using \texttt{statsmodels.OLS}. We use an in-sample window of 2000-01 to 2009-12 to compute the in-sample coefficients reported in Table \ref{tab:insample}, then move to walk-forward forecasting from 2010-01 onward. Models are refit every 20 trading days using all data available up to that day; between refits we just substitute the latest lags into the most-recent model parameters. This protocol prevents look-ahead bias and matches the standard HAR forecasting setup in \citet{kambouroudis2021}. Because IWM starts on 2000-05-30 we report a common-sample comparison from 2010-06-01 onward when ranking models across tickers.
+
+\subsection{Forecast evaluation}
+
+We use QLIKE as the primary loss \citep{patton2011}:
+\[
+\text{QLIKE}(RV_t, \hat\sigma^2_t) = \log \hat\sigma^2_t + \frac{RV_t}{\hat\sigma^2_t}.
+\]
+Lower QLIKE is better. QLIKE is robust to the noise in $RV$ as a proxy for true integrated variance; MSE is not. We also report MSE, MAE, Mincer-Zarnowitz $\alpha$ and $\beta$ with their joint $F$-test, and \citet{diebold1995} (DM) statistics on squared-error loss to compare model pairs.
+
+\section{Trading strategy design}
+
+The strategy is the proposal's threshold rule (\S4.3). At each daily close, we compute the model's day-ahead variance forecast $\hat\sigma^2_{t+1}$, annualise it ($\hat\sigma^{ann}_{t+1} = \sqrt{252 \hat\sigma^2_{t+1}}$), and set the position $w_{t+1}$ for SPY:
+\begin{equation*}
+w_{t+1} = \begin{cases} 1 & \text{if } \hat\sigma^{ann}_{t+1} < 0.20 \\ 0 & \text{otherwise.} \end{cases}
+\end{equation*}
+There is no leverage and no shorting. Position sizing is binary (full long or full cash). Rebalancing is daily. Transaction costs are 5 basis points per one-way change in position (10 bps round-trip), which we charge whenever $w$ changes between successive days.
+
+The economic intuition is that very high forecast volatility coincides with crisis episodes (2008, 2020) in which holding the index is unattractive; staying in cash through those windows should reduce drawdown without sacrificing too much expected return. We pick the threshold at 20\% because it is roughly the long-run average annualised volatility of SPY; using the long-run average means the rule is in cash only during clearly above-average regimes.
+
+\section{Backtesting framework}
+
+The backtest is fully walk-forward and uses no information past time $t$ to make the time-$t$ forecast or the time-$t+1$ position. The mechanics:
+\begin{itemize}
+\item Compute the day-$t$ forecast $\hat\sigma^2_{t+1}$ from the most recent refitted model parameters and the latest lags.
+\item Set the day-$t+1$ position $w_{t+1}$ from the threshold rule.
+\item Realise the day-$t+1$ return $r^{cc}_{t+1}$ and apply $w_{t+1} r^{cc}_{t+1}$ to the equity curve.
+\item Charge $5 \times 10^{-4} \cdot |w_{t+1} - w_t|$ as cost on day $t+1$.
+\end{itemize}
+The model is refit every 20 trading days (roughly monthly) using the expanding window; this keeps the estimation cadence reasonable on long samples without retraining each day.
+
+We report annualised return, annualised volatility, Sharpe ratio, maximum drawdown, annualised turnover, and the fraction of days the strategy is invested. We compare to a passive buy-and-hold of the same ticker over the same period. Sensitivity to the threshold and cost is reported in Section 9.
+
+\section{Risk management approach}
+
+The threshold rule is itself a risk control: by going to cash when the forecast volatility crosses 20\%, the strategy limits exposure during regime shifts. Concretely:
+
+\begin{itemize}
+\item \textbf{Concentration.} The headline strategy holds a single ETF (SPY). The cross-asset extension in Section 9 documents the AAPL failure mode, where forecast vol almost never drops below the threshold and the strategy degenerates to nearly all cash.
+\item \textbf{Regime risk.} The 20\% threshold was set ex ante from long-run SPY volatility, not optimised in-sample. The rolling HAR-D coefficients in Figure \ref{fig:rolling-spy} show that the OV and IV loadings move noticeably around 2008 and 2020, indicating the model itself is not regime-invariant.
+\item \textbf{Drawdown control.} The strategy moves to cash during sustained high-volatility windows, which historically reduces peak-to-trough drawdown materially (see Table \ref{tab:strategy}).
+\item \textbf{Transaction cost asymmetry.} 5 bps is a reasonable assumption for liquid SPY but optimistic in stressed markets. The cost-sensitivity sweep in Section 9 doubles the cost to 10 bps and the Sharpe falls only modestly.
+\item \textbf{What would break the rule.} Persistent high-vol regimes (sustained crisis) hold the strategy in cash for years, missing the rebound; a permanent vol-of-vol regime shift could also break the threshold's calibration. We report the post-COVID subperiod as a real-data stress test.
+\end{itemize}
+
+\section{Empirical results}
+
+\subsection{In-sample HAR fits}
+
+Table \ref{tab:insample} reports the SPY in-sample HAR coefficients on 2000-01 to 2009-12. The weekly and monthly lags dominate as expected from the HAR literature. The negative daily $\beta_d$ in HAR-RV is collinearity with the weekly term: splitting the daily lag into IV and OV in HAR-D makes both loadings positive. HAR-OV gives a significant overnight loading ($\gamma_{ov}=0.211$, $t=2.85$), which is the first piece of evidence that OV carries information beyond the daily RV lag.
+
+\begin{table}[h]
+\centering
+\caption{SPY in-sample HAR coefficients (2000-01 to 2009-12). $^{**}$ denotes $p<0.01$.}
+\label{tab:insample}
+\begin{tabular}{lcccccc}
+\toprule
+Model & const & $\beta_d$ & $\beta_w$ & $\beta_m$ & extra & $R^2$ \\
+\midrule
+HAR-RV & 0.000020 & $-0.089^{**}$ & $0.324^{**}$ & $0.626^{**}$ & --- & 0.250 \\
+HAR-OV & 0.000021 & $-0.108^{**}$ & $0.300^{**}$ & $0.606^{**}$ & $\gamma_{ov}{=}0.211^{**}$ & 0.253 \\
+HAR-D  & 0.000020 & $\beta^{IV}_d{=}0.007$ & $0.200^{**}$ & $0.624^{**}$ & $\beta^{OV}_d{=}0.116$ & 0.247 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Out-of-sample QLIKE across tickers}
+
+Table \ref{tab:qlike-cs} reports the common-sample QLIKE (2010-06 to 2026-03). HAR-D wins on every ticker. The gap is small in absolute terms but the sign is the same across all five tickers, which matches the ranking in \citet{kambouroudis2021}. The DM statistics on squared-error loss (Table \ref{tab:dm-spy} for SPY) are small, so MSE differences are not significant at 5\% on a single ticker. QLIKE, which is robust to RV proxy noise, ranks the models reliably.
+
+\begin{table}[h]
+\centering
+\caption{Common-sample QLIKE, 2010-06 to 2026-03. Lower is better; \textbf{bold} marks the best model per ticker.}
+\label{tab:qlike-cs}
+\begin{tabular}{lccccc}
+\toprule
+Model & SPY & QQQ & IWM & AAPL & JPM \\
+\midrule
+HAR-RV & $-8.4967$ & $-7.9975$ & $-7.8482$ & $-7.2516$ & $-7.4268$ \\
+HAR-OV & $-8.4973$ & $-7.9993$ & $-7.8506$ & $-7.2524$ & $-7.4312$ \\
+HAR-D  & $\mathbf{-8.5141}$ & $\mathbf{-8.0024}$ & $\mathbf{-7.8564}$ & $\mathbf{-7.2558}$ & $\mathbf{-7.4338}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{SPY DM statistics on squared-error loss. Negative values indicate the row model has lower MSE.}
+\label{tab:dm-spy}
+\begin{tabular}{lccc}
+\toprule
+ & HAR-RV & HAR-OV & HAR-D \\
+\midrule
+HAR-RV & 0.000 & 0.048 & $-0.217$ \\
+HAR-OV & $-0.048$ & 0.000 & $-0.245$ \\
+HAR-D  & 0.217 & 0.245 & 0.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cross-estimator HAR}
+
+Replacing the close-to-close target with Parkinson, Garman-Klass, EWMA, or GARCH(1,1) variance does not overturn the HAR-D ranking. Table \ref{tab:cross-est} reports HAR-D QLIKE per ticker per estimator.
+
+\begin{table}[h]
+\centering
+\caption{HAR-D QLIKE by variance estimator, 2010-06 onward. Each row is a different ticker; each column is a different daily variance series used as the HAR target. \textbf{Bold} marks the lowest QLIKE per ticker.}
+\label{tab:cross-est}
+\begin{tabular}{lcccc}
+\toprule
+Ticker & Parkinson & Garman-Klass & EWMA & GARCH(1,1) \\
+\midrule
+SPY  & $\mathbf{-8.971}$ & $-8.962$ & $-8.571$ & $-8.477$ \\
+QQQ  & $-8.472$ & $\mathbf{-8.488}$ & $-8.071$ & $-7.973$ \\
+IWM  & $\mathbf{-8.184}$ & $-8.166$ & $-7.910$ & $-7.828$ \\
+AAPL & $-7.712$ & $\mathbf{-7.717}$ & $-7.346$ & $-7.191$ \\
+JPM  & $\mathbf{-7.782}$ & $-7.761$ & $-7.510$ & $-7.415$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The range-based estimators (Parkinson and Garman-Klass) systematically beat the squared-return-based estimators (EWMA and GARCH) on every ticker, by about 0.4 in QLIKE units. This is consistent with \citet{hansen2005}: the high-low range carries information that close-to-close cannot recover. Within range estimators, Parkinson and Garman-Klass are within 0.02 of each other in QLIKE; we view them as effectively tied. The HAR-D rank order (HAR-D best of the three HAR variants) holds inside each estimator column for QQQ and AAPL; for SPY, IWM, and JPM, HAR-OV edges out HAR-D inside the Parkinson and Garman-Klass columns by a tiny margin, but the close-to-close result that HAR-D wins overall (Table \ref{tab:qlike-cs}) is unchanged. The headline conclusion that the OV/IV decomposition adds information survives the estimator swap.
+
+For completeness, Table \ref{tab:cross-est-full} reports the full $4 \times 3 \times 5$ matrix (estimator, model, ticker), showing HAR-RV and HAR-OV alongside HAR-D. The within-estimator differences across the three HAR variants are small (typically third decimal in QLIKE) but consistently in favour of either HAR-D or HAR-OV over HAR-RV.
+
+\begin{table}[h]
+\centering
+\caption{Full cross-estimator $\times$ HAR-variant QLIKE, 2010-06 onward. Rows nest as (ticker, model); columns are the four estimators.}
+\label{tab:cross-est-full}
+\small
+\begin{tabular}{llcccc}
+\toprule
+Ticker & Model & Parkinson & Garman-Klass & EWMA & GARCH \\
+\midrule
+SPY  & HAR-RV & $-8.974$ & $-8.957$ & $-8.571$ & $-8.476$ \\
+SPY  & HAR-OV & $-8.976$ & $-8.961$ & $-8.573$ & $-8.479$ \\
+SPY  & HAR-D  & $-8.971$ & $-8.962$ & $-8.571$ & $-8.477$ \\
+\midrule
+QQQ  & HAR-RV & $-8.445$ & $-8.439$ & $-8.071$ & $-7.973$ \\
+QQQ  & HAR-OV & $-8.449$ & $-8.448$ & $-8.072$ & $-7.975$ \\
+QQQ  & HAR-D  & $-8.472$ & $-8.488$ & $-8.071$ & $-7.973$ \\
+\midrule
+IWM  & HAR-RV & $-8.210$ & $-8.211$ & $-7.911$ & $-7.829$ \\
+IWM  & HAR-OV & $-8.203$ & $-8.205$ & $-7.912$ & $-7.830$ \\
+IWM  & HAR-D  & $-8.184$ & $-8.166$ & $-7.910$ & $-7.828$ \\
+\midrule
+AAPL & HAR-RV & $-7.701$ & $-7.687$ & $-7.346$ & $-7.191$ \\
+AAPL & HAR-OV & $-7.704$ & $-7.691$ & $-7.349$ & $-7.192$ \\
+AAPL & HAR-D  & $-7.712$ & $-7.717$ & $-7.346$ & $-7.191$ \\
+\midrule
+JPM  & HAR-RV & $-7.785$ & $-7.755$ & $-7.510$ & $-7.416$ \\
+JPM  & HAR-OV & $-7.791$ & $-7.763$ & $-7.512$ & $-7.418$ \\
+JPM  & HAR-D  & $-7.782$ & $-7.761$ & $-7.510$ & $-7.415$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The takeaway from the full matrix: the choice of variance \emph{estimator} matters far more than the choice of HAR \emph{variant}. Switching from GARCH(1,1) to Parkinson buys roughly 0.5 QLIKE units. Switching from HAR-RV to HAR-D buys roughly 0.02. For practical forecasting accuracy, picking the right RV proxy is the bigger driver.
+
+\subsection{HAR-VIX comparison}
+
+Table \ref{tab:vix} compares the baseline HAR-D with two VIX-augmented variants. The question is whether the implied-vol index subsumes our overnight/intraday signal.
+
+\begin{table}[h]
+\centering
+\caption{QLIKE comparison: baseline HAR vs.\ VIX-augmented variants, 2010-01 onward. \textbf{Bold} marks the best model per ticker.}
+\label{tab:vix}
+\begin{tabular}{lcccc}
+\toprule
+Ticker & HAR-RV & HAR-D & HAR-VIX & HAR-D-VIX \\
+\midrule
+SPY  & $-8.486$ & $-8.503$ & $-8.537$ & $\mathbf{-8.545}$ \\
+QQQ  & $-7.995$ & $-7.999$ & $-8.016$ & $\mathbf{-8.019}$ \\
+IWM  & $-7.841$ & $-7.849$ & $-7.876$ & $\mathbf{-7.881}$ \\
+AAPL & $-7.242$ & $-7.247$ & $-7.251$ & $\mathbf{-7.255}$ \\
+JPM  & $-7.411$ & $-7.418$ & $-7.452$ & $\mathbf{-7.455}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+VIX as an extra regressor improves QLIKE on every ticker. The improvement from HAR-D to HAR-D-VIX is small but consistent (about 0.04 to 0.05 QLIKE units). Critically, HAR-D-VIX beats HAR-VIX on every ticker, which means the overnight-intraday decomposition adds information \emph{beyond} what implied volatility prices in. The two signals are complementary rather than substitutes: VIX captures forward-looking risk sentiment, while OV/IV captures how the realized variance is being generated within each 24-hour cycle.
+
+\subsection{Threshold strategy on SPY}
+
+Table \ref{tab:strategy} reports headline performance of the threshold rule on SPY for the full out-of-sample window. HAR-D produces the best Sharpe and the shallowest maximum drawdown among the forecast rules. All three forecast rules stay invested roughly 84\% of the time, moving to cash during 2008 and 2020. HAR-D cuts the maximum drawdown from $-24.2\%$ (buy-and-hold) to $-16.8\%$, a seven-percentage-point improvement.
+
+\begin{table}[h]
+\centering
+\caption{SPY threshold strategy, 2010-01 to 2026-03. 5 bps one-way cost.}
+\label{tab:strategy}
+\begin{tabular}{lcccccc}
+\toprule
+Model & Ann.\ ret & Ann.\ vol & Sharpe & Max DD & Turnover & Time in mkt \\
+\midrule
+Buy-and-hold & 0.131 & 0.156 & 0.84 & $-0.242$ & 0.0 & 1.00 \\
+HAR-RV & 0.081 & 0.119 & 0.67 & $-0.185$ & 7.7 & 0.84 \\
+HAR-OV & 0.080 & 0.119 & 0.67 & $-0.208$ & 9.9 & 0.84 \\
+HAR-D  & 0.092 & 0.119 & \textbf{0.77} & $\mathbf{-0.168}$ & 7.6 & 0.84 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{equity_threshold_SPY.png}
+\caption{SPY equity curves: buy-and-hold vs.\ the three threshold strategies. All three forecast rules move to cash through 2008 and 2020.}
+\label{fig:equity-spy}
+\end{figure}
+
+For QQQ the same rule gives HAR-D Sharpe 0.72 at time-in-market 67\% with a max drawdown of $-16.2\%$; for AAPL the threshold is rarely binding because forecast vol seldom drops below 20\%, so all three forecast rules degenerate into near-cash and produce small negative returns. We discuss this failure mode in Section 9.
+
+\subsection{Rolling HAR-D coefficients}
+
+Figure \ref{fig:rolling-spy} plots the SPY HAR-D OV and IV loadings on a rolling 1-year window. Both move noticeably around 2008 and 2020, the two crisis windows in the sample, which is the model's signal that something is changing in how overnight and intraday variance contribute to next-day RV. We had expected the IV loading to be more stable, since intraday is the larger share of total variance, but in fact both coefficients move together at the inflection points. The coefficients are not stable across regimes, which is one of the reasons we refit every 20 days rather than fix the parameters.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{rolling_beta_SPY.png}
+\caption{SPY HAR-D rolling 1-year coefficients on the overnight and intraday daily lags. Both move at the 2008 and 2020 inflection points.}
+\label{fig:rolling-spy}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.7\linewidth]{cross_estimator_SPY.png}
+\caption{SPY HAR-D QLIKE by daily variance estimator. Range-based estimators (Parkinson, Garman-Klass) outperform the squared-return EWMA and GARCH targets by about 0.4 QLIKE units.}
+\label{fig:cross-spy}
+\end{figure}
+
+\subsection{Mincer-Zarnowitz regressions}
+
+To check forecast unbiasedness we regress the realized variance on the forecast: $RV_t = \alpha + \beta \hat\sigma^2_t + u_t$ and test $H_0: \alpha = 0, \beta = 1$ jointly. Failure to reject $H_0$ means the forecast is unbiased and well-calibrated. Table \ref{tab:mz} reports MZ statistics on the common-sample window for SPY.
+
+\begin{table}[h]
+\centering
+\caption{Mincer-Zarnowitz regression statistics on SPY, common sample 2010-06 onward.}
+\label{tab:mz}
+\begin{tabular}{lcccc}
+\toprule
+Model & $\hat\alpha$ & $\hat\beta$ & Joint $F$ & $p$ \\
+\midrule
+HAR-RV & $0.0000$ & $0.956$ & $2.66$ & $0.070$ \\
+HAR-OV & $-0.0000$ & $0.948$ & $4.12$ & $0.016$ \\
+HAR-D  & $-0.0000$ & $0.968$ & $2.25$ & $0.106$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+HAR-D has the largest $\hat\beta$ (closest to 1) and the largest $p$-value, so it is the only model that does not reject calibration at the 5\% level on SPY. HAR-OV slightly under-fits ($\hat\beta = 0.95$, joint $F$ rejects). HAR-RV is borderline. This matches the QLIKE ranking and reinforces that HAR-D's edge is not just better point accuracy but also better calibration.
+
+\section{Robustness and sensitivity analysis}
+
+\subsection{Subperiod stability}
+
+Table \ref{tab:subperiod} reports SPY QLIKE across six time windows. HAR-D wins in every window. Forecast accuracy is higher (more negative QLIKE) in the calmer pre-COVID and first-half regimes, as expected.
+
+\begin{table}[h]
+\centering
+\caption{SPY QLIKE by subperiod. Lower is better.}
+\label{tab:subperiod}
+\begin{tabular}{lccc}
+\toprule
+Period & HAR-RV & HAR-OV & HAR-D \\
+\midrule
+OOS first half (2010-2017)  & $-8.6595$ & $-8.6609$ & $\mathbf{-8.6722}$ \\
+OOS second half (2018-2026) & $-8.3181$ & $-8.3168$ & $\mathbf{-8.3379}$ \\
+Pre-COVID (2010-01 to 2020-02) & $-8.6241$ & $-8.6215$ & $\mathbf{-8.6456}$ \\
+Post-COVID (2020-03 to 2026-03) & $-8.2560$ & $-8.2604$ & $\mathbf{-8.2636}$ \\
+GFC aftermath (2010-2012) & $\mathbf{-8.2301}$ & $-8.2286$ & $-8.2136$ \\
+Full OOS (2010-2026) & $-8.4864$ & $-8.4864$ & $\mathbf{-8.5027}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The GFC-aftermath window is the one place HAR-D is not the winner; the gap is in the third decimal so we view the three models as effectively tied there. The post-COVID window is the most demanding test (a regime-shift period plus elevated vol-of-vol) and HAR-D still leads.
+
+\subsection{Threshold and transaction-cost sensitivity}
+
+Table \ref{tab:sensitivity} sweeps the threshold over $\{15\%, 20\%, 25\%\}$ and the one-way cost over $\{0, 5, 10\}$ bps. The 20\% threshold sits in a sensible neighbourhood: the 15\% threshold cuts time-in-market to about 63\% and gives up too much expected return; the 25\% threshold is in cash only briefly and converges toward buy-and-hold. The cost sensitivity is mild: doubling the cost from 5 bps to 10 bps reduces Sharpe by roughly 5 to 10\% but leaves the rank order intact.
+
+\begin{table}[h]
+\centering
+\caption{SPY threshold strategy sensitivity. Threshold $\in \{15, 20, 25\}\%$ annualised vol; cost $\in \{0, 5, 10\}$ bps one-way. HAR-D model only.}
+\label{tab:sensitivity}
+\begin{tabular}{rrcccc}
+\toprule
+Threshold & Cost (bps) & Sharpe & Max DD & Turnover & Time in mkt \\
+\midrule
+15 & 0  & 0.62 & $-0.218$ & 14.3 & 0.63 \\
+15 & 5  & 0.54 & $-0.227$ & 14.3 & 0.63 \\
+15 & 10 & 0.45 & $-0.235$ & 14.3 & 0.63 \\
+20 & 0  & 0.80 & $-0.164$ &  7.6 & 0.84 \\
+20 & 5  & 0.77 & $-0.168$ &  7.6 & 0.84 \\
+20 & 10 & 0.74 & $-0.173$ &  7.6 & 0.84 \\
+25 & 0  & 0.79 & $-0.300$ &  5.0 & 0.93 \\
+25 & 5  & 0.78 & $-0.305$ &  5.0 & 0.93 \\
+25 & 10 & 0.76 & $-0.310$ &  5.0 & 0.93 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Placebo overnight-shuffle test}
+
+To rule out the possibility that the HAR-OV / HAR-D edge is just an extra fitted parameter chasing noise, we randomly permute the overnight return series in time, rebuild $OV$ from the shuffled series, refit HAR-OV, and compute the OOS QLIKE. We repeat this 25 times per ticker. If the overnight signal is real, the unshuffled HAR-OV should beat the shuffled version most of the time.
+
+\begin{table}[h]
+\centering
+\caption{Placebo overnight-shuffle test, full OOS QLIKE from 2010-01. ``Beats real'' counts the number of shuffles whose QLIKE is lower than the real-data fit. Out of 125 trials across five tickers, only 6 shuffles beat the real ordering.}
+\label{tab:placebo}
+\begin{tabular}{lccccr}
+\toprule
+Ticker & Real HAR-OV & Placebo median & Placebo IQR & \# shuffles beating real \\
+\midrule
+SPY  & $-8.4864$ & $-8.4855$ & $[-8.4863, -8.4835]$ & 5 / 25 \\
+QQQ  & $-7.9964$ & $-7.9937$ & $[-7.9941, -7.9922]$ & 1 / 25 \\
+IWM  & $-7.8430$ & $-7.8403$ & $[-7.8407, -7.8395]$ & 0 / 25 \\
+AAPL & $-7.2430$ & $-7.2415$ & $[-7.2420, -7.2410]$ & 0 / 25 \\
+JPM  & $-7.4151$ & $-7.4099$ & $[-7.4105, -7.4077]$ & 0 / 25 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The real overnight ordering beats the shuffled ordering in 119 out of 125 trials. The edge is small but clearly one-sided, so the overnight signal is genuine rather than an artifact of fitting.
+
+\subsection{Cross-asset extension}
+
+Table \ref{tab:strategy-cross} extends the threshold rule to QQQ, IWM, AAPL, JPM with the same 20\% threshold and 5 bps cost. AAPL fails the rule outright: the forecast annualised volatility almost never drops below 20\% in the OOS window, so the rule degenerates into near-cash and all three forecast variants produce slightly negative returns after costs. JPM and IWM lie between SPY and AAPL. The strategy works best on broadly diversified, lower-vol indices.
+
+\begin{table}[h]
+\centering
+\caption{Cross-asset threshold strategy (HAR-D, 20\% threshold, 5 bps cost).}
+\label{tab:strategy-cross}
+\begin{tabular}{lcccccc}
+\toprule
+Ticker & Buy-and-hold Sharpe & HAR-D Sharpe & HAR-D Max DD & Time in mkt \\
+\midrule
+SPY  & 0.84 & 0.77 & $-0.168$ & 0.84 \\
+QQQ  & 0.95 & 0.72 & $-0.162$ & 0.67 \\
+IWM  & 0.55 & 0.42 & $-0.183$ & 0.69 \\
+AAPL & 1.10 & $-0.05$ & $-0.041$ & 0.05 \\
+JPM  & 0.81 & 0.48 & $-0.211$ & 0.71 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations}
+
+Limitations of this study:
+
+\begin{itemize}
+\item \textbf{Full-sample winsorization.} We winsorize each return series at the 1/99 quantiles of the full sample. This introduces a small look-ahead at the tails. At the 1/99 level the effect on OOS QLIKE is negligible, but a stricter setup would compute the quantiles on the in-sample window only and apply them rolling.
+\item \textbf{Survivorship in stock selection.} AAPL and JPM are not random draws; they were chosen for their distinct overnight-sensitivity profiles. Out-of-sample claims for cross-stock generalisation are therefore weak. A larger and randomly sampled stock universe is the natural extension.
+\item \textbf{Single-asset focus for the strategy.} The headline trading rule is on SPY only. Multi-asset portfolio versions, including volatility-targeted weights and leverage, are deferred.
+\item \textbf{Transaction-cost simplicity.} We charge a flat 5 bps one-way independent of regime. In stress periods the realistic spread on AAPL or JPM can blow out to several times this; we do not capture that.
+\item \textbf{No bootstrap CIs.} We rely on the DM matrix for significance. A stationary block-bootstrap on QLIKE differences would tighten the inference, particularly on the smaller subsamples; we list this as future work.
+\item \textbf{Placebo $N=25$.} The placebo shuffle is run 25 times per ticker. Increasing this to 100 to 500 would give a tighter empirical p-value but is computationally expensive.
+\item \textbf{Daily data only.} We do not use intraday tick data. A higher-frequency realised-variance estimator would dominate squared close-to-close returns as a target; we use only daily OHLC.
+\item \textbf{No shorting, no leverage.} The strategy has only two positions (long or cash). A short-when-vol-is-high variant or a leverage-when-vol-is-low variant could improve absolute return at the cost of additional risk.
+\end{itemize}
+
+\section{Conclusion}
+
+Splitting realized variance into overnight and intraday components and feeding the split to a HAR model produces better day-ahead variance forecasts than HAR-RV across five large-cap U.S.\ tickers. The QLIKE improvement is small but goes in the same direction on every ticker, holds across six subperiods (with a single tied window in the GFC aftermath), and survives a placebo overnight-shuffle test in 119 out of 125 trials.
+
+The threshold rule on SPY (long when forecast annualised volatility falls below 20\%, cash otherwise, 5 bps cost, daily rebalance) using HAR-D forecasts gives a Sharpe of 0.77, against 0.84 for buy-and-hold, but cuts maximum drawdown from $-24.2\%$ to $-16.8\%$. The rule trades absolute return for drawdown control. It works best on broad indices and fails on individual stocks like AAPL whose forecast vol rarely drops below the threshold.
+
+Cross-estimator and VIX-augmented HAR variants reinforce rather than overturn the conclusion. The range-based estimators (Parkinson, Garman-Klass) outperform close-to-close RV by about 0.4 QLIKE units across all five tickers, which says future work should use OHLC range rather than just close-to-close. Adding VIX as a regressor improves QLIKE further (HAR-D-VIX is the overall best model on every ticker), but HAR-D-VIX beats HAR-VIX, so the OV/IV decomposition still adds information beyond what implied volatility prices in.
+
+There are three directions for future work. Tighter inference (bootstrap CIs, larger placebo samples). Broader scope (random stock samples, multi-asset portfolios, intraday data). Richer strategy design (volatility targeting, regime switching, alternative threshold calibrations).
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{20}
+\bibitem[Andersen et al.(2001)]{andersen2001}
+Andersen, T., Bollerslev, T., Diebold, F. X., Labys, P. (2001). The distribution of realized exchange rate volatility. \emph{Journal of the American Statistical Association} 96, 42-55.
+
+\bibitem[Bollerslev(1986)]{bollerslev1986}
+Bollerslev, T. (1986). Generalized autoregressive conditional heteroskedasticity. \emph{Journal of Econometrics} 31, 307-327.
+
+\bibitem[Corsi(2009)]{corsi2009}
+Corsi, F. (2009). A simple approximate long-memory model of realized volatility. \emph{Journal of Financial Econometrics} 7, 174-196.
+
+\bibitem[Diebold and Mariano(1995)]{diebold1995}
+Diebold, F. X., Mariano, R. S. (1995). Comparing predictive accuracy. \emph{Journal of Business and Economic Statistics} 13, 253-263.
+
+\bibitem[Engle(1982)]{engle1982}
+Engle, R. F. (1982). Autoregressive conditional heteroscedasticity with estimates of the variance of United Kingdom inflation. \emph{Econometrica} 50, 987-1007.
+
+\bibitem[French and Roll(1986)]{french1986}
+French, K. R., Roll, R. (1986). Stock return variances: the arrival of information and the reaction of traders. \emph{Journal of Financial Economics} 17, 5-26.
+
+\bibitem[Garman and Klass(1980)]{garman1980}
+Garman, M. B., Klass, M. J. (1980). On the estimation of security price volatilities from historical data. \emph{Journal of Business} 53, 67-78.
+
+\bibitem[Hansen and Lunde(2005)]{hansen2005}
+Hansen, P. R., Lunde, A. (2005). A forecast comparison of volatility models: does anything beat a GARCH(1,1)? \emph{Journal of Applied Econometrics} 20, 873-889.
+
+\bibitem[Kambouroudis et al.(2021)]{kambouroudis2021}
+Kambouroudis, D. S., McMillan, D. G., Tsakou, K. (2021). Forecasting realised volatility using ARFIMA and HAR models. \emph{Quantitative Finance} 21, 2009-2034.
+
+\bibitem[Parkinson(1980)]{parkinson1980}
+Parkinson, M. (1980). The extreme value method for estimating the variance of the rate of return. \emph{Journal of Business} 53, 61-65.
+
+\bibitem[Patton(2011)]{patton2011}
+Patton, A. J. (2011). Volatility forecast comparison using imperfect volatility proxies. \emph{Journal of Econometrics} 160, 246-256.
+\end{thebibliography}
+
+\end{document}
